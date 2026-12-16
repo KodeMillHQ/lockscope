@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Lockscope app icon: option C "Rows" from design/icon-mock.html. 128 x 128 grid. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f373e"/><stop offset="1" stop-color="#171b1f"/>
+    </linearGradient>
+    <linearGradient id="teal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#63d8cc"/><stop offset="1" stop-color="#2aa398"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#tile)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="27.5" fill="none" stroke="#ffffff" stroke-opacity=".16" stroke-width="1.5"/>
+  <rect x="24" y="26" width="80" height="14" rx="5" fill="#627280"/>
+  <rect x="24" y="46" width="80" height="14" rx="5" fill="#627280"/>
+  <rect x="20" y="64" width="88" height="18" rx="6" fill="url(#teal)"/>
+  <rect x="24" y="88" width="80" height="14" rx="5" fill="#627280"/>
+  <g fill="#14171a" fill-opacity=".45">
+    <rect x="34" y="31" width="44" height="4" rx="2"/>
+    <rect x="34" y="51" width="34" height="4" rx="2"/>
+    <rect x="32" y="71" width="50" height="4" rx="2" fill-opacity=".6"/>
+    <rect x="34" y="93" width="40" height="4" rx="2"/>
+  </g>
+</svg>

@@ -1,0 +1,108 @@
+# Build the RPM and the DEB and put them on the GitHub release page.
+#
+#   git tag v0.6.3 && git push origin v0.6.3     builds both, then creates the release v0.6.3 with the files
+#   Actions -> release -> Run workflow           builds both and keeps them as run artifacts (no release is created)
+#
+# The tag must match the version in Cargo.toml (v0.6.3 <-> version = "0.6.3"), otherwise the run stops at the first job.
+# Packages are x86_64 (amd64) only.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: check version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ -n "$version" ] || { echo "could not read the version from Cargo.toml" >&2; exit 1; }
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}" >&2; exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+  rpm:
+    name: build rpm (Fedora)
+    needs: version
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - name: install build tools
+        run: dnf -y install git rpm-build cargo rust gcc desktop-file-utils python3 tar gzip findutils
+      - uses: actions/checkout@v4
+      - name: build
+        env:
+          PV_PACKAGER: "Lockscope release <noreply@github.com>"
+        run: scripts/prepare-rpm.sh --build
+      - name: collect
+        run: |
+          mkdir -p out
+          cp dist/rpmbuild/RPMS/*/lockscope-*.rpm out/
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: out/*.rpm
+          if-no-files-found: error
+
+  deb:
+    name: build deb (Ubuntu 22.04)
+    needs: version
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: install rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: build
+        run: scripts/build-deb.sh
+      - name: check the package
+        run: |
+          dpkg-deb -I dist/deb/lockscope_*_amd64.deb
+          dpkg-deb -c dist/deb/lockscope_*_amd64.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/deb/*.deb
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: [version, rpm, deb]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: checksums
+        working-directory: files
+        run: sha256sum *.rpm *.deb > SHA256SUMS && cat SHA256SUMS
+      - name: create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" files/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --title "Lockscope $VERSION" --generate-notes
+          fi

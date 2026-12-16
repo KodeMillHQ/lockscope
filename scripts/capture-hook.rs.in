@@ -1,0 +1,116 @@
+// Debug hook for scripts/capture-check.sh. It is appended to a THROWAWAY COPY of src/ui.rs, never to
+// the real source, and is not part of the build (the .in extension keeps cargo from seeing it).
+// Everything is driven by PV_* environment variables; see the scenes in the script.
+impl ProcessApp {
+    fn debug_capture(&mut self, ctx: &Context) {
+        let Ok(out) = std::env::var("PV_SHOT") else { return };
+        let t = ctx.input(|i| i.time);
+        if t > 0.3 && matches!(self.drop, DropState::Idle) && !ctx.data(|d| d.get_temp::<bool>(Id::new("pv-dropped")).unwrap_or(false)) {
+            ctx.data_mut(|d| d.insert_temp(Id::new("pv-dropped"), true));
+            if let Ok(path) = std::env::var("PV_DEMO_DROP") {
+                let p = PathBuf::from(path);
+                self.begin_check(vec![p]);
+            }
+        }
+        if t > 1.0 && std::env::var("PV_DEMO").as_deref() == Ok("changed") && matches!(self.drop, DropState::Ready { .. }) {
+            // Demonstration only: a real note needs a real change between two checks.
+            self.changed_note = Some("Changed since the last check: was WARNING, now CLEAR. soffice.bin (pid 31877) no longer holds it.".into());
+        }
+        if t > 0.3 && std::env::var("PV_DEMO").as_deref() == Ok("alerts") {
+            // Demonstration data only (never shipped): the capture shows the list with two alerts.
+            self.alerts = vec![
+                Alert { key: AlertKey::User(1002, true), since: None, age: Duration::ZERO, title: "build is at 96% of a limit".into(), detail: "process limit: 3,930 of 4,096 · see Users, Limits".into(), level: crate::users::Level::Red },
+                Alert { key: AlertKey::Disk(12557, None), since: std::time::Instant::now().checked_sub(Duration::from_secs(18)), age: Duration::from_secs(18), title: "firefox".into(), detail: "pid 12557 · usually a slow disk or network mount".into(), level: crate::users::Level::Amber },
+            ];
+            self.alerts_open = true;
+        }
+        if t > 0.2 && t < 0.4 { if let Ok(sz) = std::env::var("PV_SIZE") { let v: Vec<f32> = sz.split('x').map(|x| x.parse().unwrap()).collect(); ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(v[0], v[1]))); } }
+        if t > 0.3 && std::env::var("PV_VIEW").is_ok() && !ctx.data(|d| d.get_temp::<bool>(Id::new("pv-view")).unwrap_or(false)) {
+            ctx.data_mut(|d| d.insert_temp(Id::new("pv-view"), true));
+            self.show_view(match std::env::var("PV_VIEW").as_deref() { Ok("users") => View::Users, Ok("locks") => View::Locks, Ok("network") => View::Network, Ok("processes") => View::Processes, _ => View::Performance });
+            match std::env::var("PV_DEMO").as_deref() {
+                Ok("recent") => {
+                    for (p, sev) in [("/home/me/Documents/report.ods", Severity::Clear), ("/home/me/Downloads", Severity::Info), ("/run/media/me/USB/a-very-long-folder-name/with/many/parts/archive.tar.gz", Severity::Block)] {
+                        self.remember_check(&FileReport { target: crate::model::FileTarget { display: p.into(), is_dir: false, mount: None }, holders: Vec::new(), hidden_processes: 0, verdict: Verdict { severity: sev, title: "x".into(), lines: Vec::new() } });
+                    }
+                    self.recent_open = true;
+                }
+                Ok("palette") => {
+                    self.open_palette();
+                    self.palette_query = std::env::var("PV_PQUERY").unwrap_or_default();
+                }
+                Ok("help") => self.help_open = true,
+                Ok("changed") => {
+                    self.begin_check(vec![std::path::PathBuf::from("/etc/hosts")]);
+                }
+                _ => {}
+            }
+            if let Ok(q) = std::env::var("PV_NETQ") { self.net_query = q; }
+            if let Ok(f) = std::env::var("PV_NFILTER") { self.net_filter = match f.as_str() { "listening" => NetFilter::Listening, "connected" => NetFilter::Connected, _ => NetFilter::All }; }
+            if let Ok(i) = std::env::var("PV_NETROW") { let rows = self.visible_net(); if let Some(r) = i.parse::<usize>().ok().and_then(|i| rows.get(i)) { self.net_sel = Some(r.socket.inode); } }
+            if let Ok(q) = std::env::var("PV_LOCKQ") { self.lock_query = q; }
+            if let Ok(f) = std::env::var("PV_LFILTER") { self.lock_filter = match f.as_str() { "mine" => LockFilter::Mine, "waiting" => LockFilter::Waiting, _ => LockFilter::All }; }
+            if let Ok(i) = std::env::var("PV_LOCKROW") { let rows = self.visible_locks(); if let Some(r) = i.parse::<usize>().ok().and_then(|i| rows.get(i)) { self.lock_sel = Some(r.key()); } }
+            if let Ok(t) = std::env::var("PV_UTAB") { self.user_tab = match t.as_str() { "sessions" => UserTab::Sessions, "privileges" => UserTab::Privileges, "limits" => UserTab::Limits, _ => UserTab::Overview }; }
+            if let Ok(u) = std::env::var("PV_USER") { self.user_sel = u.parse().ok(); }
+            if std::env::var("PV_SYSTEM").is_ok() { self.show_system = true; }
+            if let Ok(q) = std::env::var("PV_UQUERY") { self.user_query = q; }
+        }
+        if t > 1.8 && std::env::var("PV_PATH").is_ok() && !ctx.data(|d| d.get_temp::<bool>(Id::new("pv-path")).unwrap_or(false)) {
+            ctx.data_mut(|d| d.insert_temp(Id::new("pv-path"), true));
+            self.path_input = std::env::var("PV_PATH").unwrap();
+            self.check_typed_path();
+        }
+        if t > 1.5 && self.selected.is_none() && std::env::var("PV_SELECT").is_ok() {
+            let wanted = std::env::var("PV_SELECT").unwrap();
+            let pid: i32 = if wanted == "self" { std::process::id() as i32 } else { wanted.parse().unwrap() };
+            let keep_pane = self.pane;
+            self.select(pid);
+            match std::env::var("PV_FILETAB").as_deref() {
+                Ok("open") => { self.pane = Pane::Files; self.file_tab = FileTab::Open; }
+                Ok("locks") => { self.pane = Pane::Files; self.file_tab = FileTab::Locks; }
+                Ok("mapped") => { self.pane = Pane::Files; self.file_tab = FileTab::Mapped; }
+                _ => {}
+            }
+            if std::env::var("PV_DEMO_DROP").is_ok() { self.pane = keep_pane; }
+        }
+        if t > 2.5 && std::env::var("PV_CONFIRM").is_ok() && self.confirm_end.is_none() {
+            if let Some(pid) = self.selected { self.confirm_end = Some((pid, Instant::now())); }
+        }
+        if t > 0.3 && !ctx.data(|d| d.get_temp::<bool>(Id::new("pv-setup")).unwrap_or(false)) {
+            ctx.data_mut(|d| d.insert_temp(Id::new("pv-setup"), true));
+            if std::env::var("PV_TREE").is_ok() { self.tree = true; }
+            if let Ok(c) = std::env::var("PV_COLS") { self.cols = ColumnSet::from_text(&c.replace(',', "
+")); }
+            if let Ok(c) = std::env::var("PV_SORT") { if let Some(col) = Col::from_key(&c) { self.sort = Sort { col, ascending: col.starts_ascending() }; } }
+            if let Ok(q) = std::env::var("PV_QUERY") { self.query = q; }
+            if let Ok(c) = std::env::var("PV_COLLAPSE") { for pid in c.split(',').filter_map(|x| x.parse::<i32>().ok()) { self.collapsed.insert(pid); } }
+            if std::env::var("PV_PAUSE").is_ok() { self.live = false; }
+            if let Ok(t) = std::env::var("PV_THEME") { let th = if t == "light" { Theme::Light } else { Theme::Dark }; let st = self.settings; self.apply_settings(ctx, Settings { theme: th, ..st }); }
+            if let Ok(z) = std::env::var("PV_ZOOM") { let st = self.settings; self.apply_settings(ctx, Settings { zoom: z.parse().unwrap(), ..st }); }
+            if let Ok(pg) = std::env::var("PV_SETTINGS") { self.settings_open = true; self.settings_page = match pg.as_str() { "about" => SettingsPage::About, "licenses" => SettingsPage::Licenses, _ => SettingsPage::Appearance }; }
+            if let Ok(q) = std::env::var("PV_LICQ") { self.lic_query = q; }
+            if let Ok(i) = std::env::var("PV_LICSEL") { self.lic_sel = i.parse().ok(); }
+            if let Ok(u) = std::env::var("PV_SCOPE") { self.show_scope(Scope::User { uid: u.parse().unwrap(), name: "devbox".into() }); }
+        }
+        if t > 1.0 && std::env::var("PV_OPENCOLS").is_ok() && !ctx.data(|d| d.get_temp::<bool>(Id::new("pv-oc")).unwrap_or(false)) {
+            ctx.data_mut(|d| d.insert_temp(Id::new("pv-oc"), true));
+            self.toggle_columns = true;
+        }
+        let at: f64 = std::env::var("PV_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(3.5);
+        if t > at && !ctx.data(|d| d.get_temp::<bool>(Id::new("pv-shot")).unwrap_or(false)) {
+            ctx.data_mut(|d| d.insert_temp(Id::new("pv-shot"), true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                use std::io::Write;
+                let [w, h] = img.size();
+                let mut f = std::fs::File::create(&out).unwrap();
+                write!(f, "P6\n{w} {h}\n255\n").unwrap();
+                let mut buf = Vec::with_capacity(w * h * 3);
+                for c in img.pixels() { buf.extend_from_slice(&[c.r(), c.g(), c.b()]); }
+                f.write_all(&buf).unwrap();
+                std::process::exit(0);
+            })));
+        }
+        ctx.request_repaint();
+    }
+}
