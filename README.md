@@ -51,6 +51,7 @@ A mistyped path gets a "did you mean" when exactly one name in that folder is cl
 ## Views
 
 - **Processes**: name, PID, user, CPU, GPU, memory, disk and locks. Flat or **Tree** (a collapsed branch shows the combined CPU below it). New and exited processes are tinted for 3 s. The right pane shows a process's full command, parent, systemd unit, listening ports, CPU and memory history, and its **Open** files, **Locks** and **Mapped** files. **Columns** adds State, virtual and shared memory, separate disk read/write, Command, Started, Threads, Nice, Ports, CPU peak and Mem change.
+- **Ending several processes**: tick the box in front of each row (the box in the header ticks every row shown), or Ctrl+click a row, or Shift+click for a run. In Tree view, ticking a closed branch marks the processes inside it that you may end. The marked list opens in the right pane, then **End N processes** shows one confirm that names every process and ends with a result per process. Rows you may not end (other users', pid 1, Lockscope itself, kernel threads) have a dashed box and say why on hover. A plain click only inspects a row and never changes the marks.
 - **Locks**: every locked file on the machine, who holds it and who waits. The kernel names a lock by device and inode; the path is shown when the holder's open files are readable, otherwise you see the device and inode.
 - **Network**: sockets filtered by *All*, *Listening* or *Connected*, searchable by program, address, port or service. Addresses are numbers only; Lockscope looks nothing up.
 - **Performance**: live graphs of the last 60 s for CPU (total and per core), memory, GPU, disk and network. Missing data says "Not available on this machine"; it never draws zeros.
@@ -69,9 +70,12 @@ A mistyped path gets a "did you mean" when exactly one name in that folder is cl
 | **Ctrl+F** or `/` | Search |
 | `U` `L` `N` | Users, Locks, Network |
 | `T` / `C` | Tree / Columns |
+| `X` | Mark or unmark the highlighted row |
+| **Shift+↑** / **Shift+↓** | Mark rows as the highlight moves |
+| **Ctrl+A** | Mark every row shown that you may end |
 | **Space** | Pause live updates |
 | **F5** | Refresh and re-check |
-| **Esc** | Clear the current result |
+| **Esc** | Close the confirm, then clear the marks and the current result |
 | **Ctrl+,** | Settings |
 | **Ctrl +** / **Ctrl -** / **Ctrl 0** | Text size |
 
@@ -81,7 +85,7 @@ Single letters never act while you type in a box.
 
 - **Reads**: `/proc`, plus `/etc/group`, `/run/utmp` and `/var/log/lastlog` for the Users view. It does not read `/etc/shadow` or sudoers. User names come from `/etc/passwd`.
 - **Sends**: nothing. The `kodemill.com` link only asks your browser to open the address when you click it.
-- **Changes**: one thing. **End process** sends `SIGTERM` to a process you own, after a confirm click. No force-kill.
+- **Changes**: one thing. **End process**, or **End N processes** for the ones you marked, sends `SIGTERM` to processes you own, after a confirm click (as root: to any user's). No force-kill, nothing else is sent. A pid that was handed to a newer process since you marked it is skipped, not signalled.
 - **Visibility**: other users' open files, disk, GPU and sockets are hidden unless you run it as root. Anything it cannot read shows a dash with the reason, never a zero.
 - **Saves**: your choices as plain lines in `~/.config/lockscope/` (settings, columns, window size). Nothing else is stored; history and verdicts live in memory only. Before 0.6.0 the app was called Process Viewer and used `~/.config/process-viewer/`; those settings are still read.
 

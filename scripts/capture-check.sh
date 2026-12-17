@@ -78,6 +78,11 @@ SCENES=(
   "pane-open-files|1280x760|PV_SELECT=self PV_FILETAB=open PV_AT=5"
   "pane-locks-small|960x600|PV_SELECT=self PV_FILETAB=locks PV_THEME=light PV_AT=5"
   "pane-mapped|1280x760|PV_SELECT=self PV_FILETAB=mapped PV_AT=5"
+  "marked-list|1280x760|PV_MARK=3 PV_AT=5"
+  "marked-confirm-light|1280x760|PV_MARK=3:confirm PV_THEME=light PV_AT=5"
+  "marked-hidden-small|960x600|PV_MARK=3 PV_QUERY_AFTER=systemd PV_AT=5"
+  "marked-result-dark|1280x760|PV_MARK=4:result PV_AT=5"
+  "marked-tree|1280x760|PV_MARK=2 PV_TREE=1 PV_AT=5"
 )
 
 fail=0
@@ -86,9 +91,15 @@ for scene in "${SCENES[@]}"; do
   png="$OUT/$name.png"
   rm -f "$png" "$png.err" "$png.ppm"
   rm -rf "$W/cfg"
-  # shellcheck disable=SC2086
-  env XDG_CONFIG_HOME="$W/cfg" PV_SIZE="$size" PV_AT="${PV_AT:-4}" $vars PV_SHOT="$png.ppm" \
-      timeout 60 "$W/target/release/lockscope" 2>"$png.err" || true
+  # The desktop sometimes does not deliver the frame the screenshot waits for (seen on an idle, healthy
+  # session: about one run in ten). One retry for "no picture"; a crash still shows in the stderr check below.
+  for attempt in 1 2; do
+    # shellcheck disable=SC2086
+    env XDG_CONFIG_HOME="$W/cfg" PV_SIZE="$size" PV_AT="${PV_AT:-4}" $vars PV_SHOT="$png.ppm" \
+        timeout 60 "$W/target/release/lockscope" 2>"$png.err" || true
+    [ -s "$png.ppm" ] && break
+    [ "$attempt" = 1 ] && echo "retry $name: no picture the first time"
+  done
   if [ ! -s "$png.ppm" ]; then
     echo "FAIL $name: no picture was written"; fail=1; continue
   fi

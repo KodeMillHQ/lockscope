@@ -23,10 +23,13 @@ pub(super) enum Command {
     Tree,
     Refresh,
     ClearCheck,
+    MarkVisible,
+    ClearMarks,
+    EndMarked,
 }
 
 impl Command {
-    const ALL: [Command; 12] = [
+    const ALL: [Command; 15] = [
         Command::Processes,
         Command::Users,
         Command::Locks,
@@ -39,6 +42,9 @@ impl Command {
         Command::Tree,
         Command::Refresh,
         Command::ClearCheck,
+        Command::MarkVisible,
+        Command::ClearMarks,
+        Command::EndMarked,
     ];
 
     fn label(self, live: bool) -> &'static str {
@@ -56,6 +62,9 @@ impl Command {
             Self::Tree => "Toggle Tree view",
             Self::Refresh => "Refresh now",
             Self::ClearCheck => "Clear the file check",
+            Self::MarkVisible => "Mark every process shown",
+            Self::ClearMarks => "Clear marks",
+            Self::EndMarked => "End marked processes…",
         }
     }
 
@@ -71,7 +80,9 @@ impl Command {
             Self::Help => "?",
             Self::Tree => "T",
             Self::Refresh => "F5",
-            Self::ClearCheck => "Esc",
+            Self::ClearCheck | Self::ClearMarks => "Esc",
+            Self::MarkVisible => "Ctrl A",
+            Self::EndMarked => "",
         }
     }
 }
@@ -129,6 +140,7 @@ impl ProcessApp {
             Command::ALL
                 .into_iter()
                 .filter(|c| *c != Command::ClearCheck || has_check)
+                .filter(|c| !matches!(c, Command::ClearMarks | Command::EndMarked) || !self.marks.is_empty())
                 .filter(|c| q.is_empty() || c.label(self.live).to_lowercase().contains(&q))
                 .map(Item::Command),
         );
@@ -161,6 +173,13 @@ impl ProcessApp {
                 }
             }
             Command::ClearCheck => self.clear_check(),
+            Command::MarkVisible => {
+                self.show_view(View::Processes);
+                let rows = self.display_rows();
+                self.mark_visible(&rows);
+            }
+            Command::ClearMarks => self.clear_marks(),
+            Command::EndMarked => self.begin_end_marked(),
         }
         let _ = ctx;
     }
@@ -335,9 +354,17 @@ const SHORTCUTS: [(&str, &[(&str, &[&str])]); 3] = [
     ),
     (
         "Processes",
-        &[("Tree view", &["T"]), ("Column chooser", &["C"]), ("Search", &["/"]), ("Move selection", &["Up", "Down"])],
+        &[
+            ("Tree view", &["T"]),
+            ("Column chooser", &["C"]),
+            ("Search", &["/"]),
+            ("Move selection", &["Up", "Down"]),
+            ("Mark or unmark the row", &["X"]),
+            ("Mark rows as you move", &["Shift", "Up", "Down"]),
+            ("Mark every process shown", &["Ctrl", "A"]),
+        ],
     ),
-    ("Views", &[("Users", &["U"]), ("Locks", &["L"]), ("Network", &["N"]), ("Clear a file check", &["Esc"])]),
+    ("Views", &[("Users", &["U"]), ("Locks", &["L"]), ("Network", &["N"]), ("Clear a file check or the marks", &["Esc"])]),
 ];
 
 fn key_chip(ui: &mut Ui, text: &str, colors: &Palette) {
@@ -548,7 +575,29 @@ mod tests {
         for c in Command::ALL {
             assert!(!c.label(true).is_empty());
             let words = c.label(true).to_lowercase();
+            if c == Command::EndMarked {
+                // The one command about ending: it only opens the confirm step (see the next test).
+                continue;
+            }
             assert!(!words.contains("end ") && !words.contains("kill") && !words.contains("stop") && !words.contains("terminate"), "{words}");
         }
+    }
+
+    #[test]
+    fn end_marked_from_the_palette_only_opens_the_confirm() {
+        let mut app = app_with_processes();
+        let ctx = Context::default();
+        assert!(!app.palette_items().contains(&Item::Command(Command::EndMarked)), "nothing marked: not offered");
+        assert!(!app.palette_items().contains(&Item::Command(Command::ClearMarks)));
+        app.sample.processes[0].ruid = unsafe { libc::geteuid() };
+        let pid = app.sample.processes[0].pid;
+        app.toggle_mark(pid);
+        assert!(app.is_marked(pid), "a real mark, made the way a click makes it");
+        app.pane = Pane::Process;
+        assert!(app.palette_items().contains(&Item::Command(Command::EndMarked)));
+        app.run_command(Command::EndMarked, &ctx);
+        assert_eq!(app.batch, Batch::Confirming, "a confirm click is still needed");
+        assert_eq!(app.pane, Pane::Marked);
+        assert!(app.notice.is_none(), "nothing was sent: there is no result yet");
     }
 }

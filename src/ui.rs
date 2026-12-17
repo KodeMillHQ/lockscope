@@ -33,12 +33,14 @@ use crate::users::UsersReport;
 mod alerts_view;
 mod copy_text;
 mod locks_view;
+mod marks;
 mod network_view;
 mod palette_view;
 mod settings_view;
 mod users_view;
 use alerts_view::{Alert, AlertKey};
 use locks_view::LockFilter;
+use marks::{Batch, MarkClick};
 use network_view::{NetFilter, NetTab};
 use settings_view::SettingsPage;
 use users_view::{Scope, UserTab};
@@ -90,6 +92,10 @@ struct Palette {
     sev_warn: Color32,
     sev_block: Color32,
     drop_tint: Color32,
+    /// Row and bar fill for processes marked to be ended together.
+    mark_fill: Color32,
+    /// Ink on the accent colour (the tick in a checked box).
+    on_accent: Color32,
 }
 
 fn palette_dark() -> Palette {
@@ -126,6 +132,8 @@ fn palette_dark() -> Palette {
         sev_warn: Color32::from_rgb(56, 45, 26),
         sev_block: Color32::from_rgb(57, 31, 31),
         drop_tint: Color32::from_rgba_unmultiplied(27, 94, 89, 70),
+        mark_fill: Color32::from_rgb(22, 65, 63),
+        on_accent: Color32::from_rgb(20, 23, 26),
     }
 }
 
@@ -163,6 +171,8 @@ fn palette_light() -> Palette {
         sev_warn: Color32::from_rgb(244, 230, 195),
         sev_block: Color32::from_rgb(247, 217, 214),
         drop_tint: Color32::from_rgba_unmultiplied(11, 118, 109, 50),
+        mark_fill: Color32::from_rgb(211, 235, 232),
+        on_accent: Color32::WHITE,
     }
 }
 
@@ -230,6 +240,8 @@ enum Pane {
     /// The selected process's file lists (open, locks, mapped): `file_tab` says which.
     Files,
     File,
+    /// The processes marked to be ended together: the list, the confirm step, the result.
+    Marked,
 }
 
 /// One line of the "Recent" list under the path box.
@@ -275,6 +287,16 @@ pub struct ProcessApp {
     last_metrics: Instant,
     drop: DropState,
     confirm_end: Option<(i32, Instant)>,
+    /// Processes marked to be ended together: pid -> start time (ticks) when marked, so a reused pid is told apart.
+    marks: HashMap<i32, Option<u64>>,
+    mark_anchor: Option<i32>,
+    batch: Batch,
+    /// Said under the marked list, e.g. which processes of a branch were left out.
+    mark_note: Option<String>,
+    /// When the confirm or the result appeared (see `settled`).
+    batch_at: Instant,
+    /// Pids the table showed last frame (kept only while something is marked).
+    visible_pids: Option<HashSet<i32>>,
     notice: Option<(String, Instant)>,
     cols: ColumnSet,
     tree: bool,
@@ -410,6 +432,12 @@ impl ProcessApp {
             last_metrics: Instant::now(),
             drop: DropState::Idle,
             confirm_end: None,
+            marks: HashMap::new(),
+            mark_anchor: None,
+            batch: Batch::Idle,
+            mark_note: None,
+            visible_pids: None,
+            batch_at: Instant::now(),
             notice: None,
             cols: ColumnSet::default(),
             tree: false,
@@ -521,6 +549,7 @@ impl ProcessApp {
                     let first = self.last_snapshot.is_none();
                     self.flash_changes(&mut sample);
                     self.sample = sample;
+                    self.prune_marks();
                     if !first {
                         let gone = &self.gone_at;
                         self.proc_history.record(Instant::now(), self.sample.processes.iter().filter(|p| !gone.contains_key(&p.pid)));
@@ -772,8 +801,16 @@ impl ProcessApp {
         let plain = ctx.input(|i| !i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command);
         let pressed = |key: Key| plain && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
         if pressed(Key::Escape) {
-            self.clear_check();
-            self.confirm_end = None;
+            if self.batch == Batch::Confirming {
+                // The first Esc only closes the confirm; the marks stay.
+                self.batch = Batch::Idle;
+            } else {
+                self.clear_check();
+                self.confirm_end = None;
+                if self.view == View::Processes {
+                    self.clear_marks();
+                }
+            }
         }
         if pressed(Key::Space) {
             self.toggle_live();
@@ -841,6 +878,20 @@ impl ProcessApp {
         if pressed(Key::C) {
             self.toggle_columns = true;
         }
+        // Shift+arrows mark as they move. They are consumed first: a plain arrow also matches with Shift held.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::ArrowDown)) {
+            self.extend_marks(1);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::ArrowUp)) {
+            self.extend_marks(-1);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+            let rows = self.display_rows();
+            self.mark_visible(&rows);
+        }
+        if pressed(Key::X) {
+            self.mark_highlighted();
+        }
         if pressed(Key::ArrowDown) {
             self.move_selection(1);
         }
@@ -874,7 +925,12 @@ impl ProcessApp {
             None => last as usize,
         };
         let pid = pids[next];
+        // Moving the highlight while the marked list is open does not close it.
+        let keep_pane = self.pane == Pane::Marked;
         self.select(pid);
+        if keep_pane {
+            self.pane = Pane::Marked;
+        }
         self.scroll_nearest = Some(pid);
     }
 
@@ -1073,6 +1129,7 @@ impl eframe::App for ProcessApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.keys(&ctx);
+        self.settle_batch();
         self.take_drop(&ctx);
         self.paint_drop_hover(&ctx);
 
@@ -1080,7 +1137,7 @@ impl eframe::App for ProcessApp {
         // The window comes last (see the end of this function); everything under it is drawn first.
         let (pane_w, narrow) = layout_metrics(ui.available_width());
         // Room for the table: the window minus the right pane and the central panel's margins.
-        let shown = self.cols.fit(ui.available_width() - pane_w - TABLE_MARGIN, TABLE_GAP);
+        let shown = self.cols.fit(ui.available_width() - pane_w - TABLE_MARGIN - marks::MARK_COL_W - TABLE_GAP, TABLE_GAP);
         if !shown.contains(&self.sort.col) {
             // The column is hidden at this width; do not sort by something the user cannot see.
             self.sort = Sort { col: Col::Name, ascending: true };
@@ -1540,6 +1597,11 @@ fn status_bar(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette) {
             ui.label(RichText::new(count.to_string()).size(14.0).strong().color(colors.text));
             ui.label(small("processes".into()));
             ui.label(small("·".into()));
+            if app.view == View::Processes && !app.marks.is_empty() {
+                ui.label(RichText::new(app.marks.len().to_string()).size(14.0).strong().color(colors.text));
+                ui.label(small("marked".into()));
+                ui.label(small("·".into()));
+            }
             ui.label(RichText::new(locks.to_string()).size(14.0).strong().color(colors.text));
             ui.label(small("kernel locks".into()));
             ui.label(small("·".into()));
@@ -1559,6 +1621,13 @@ fn status_bar(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette) {
 
 fn process_table(ui: &mut Ui, app: &mut ProcessApp, shown: &[Col]) {
     let rows = app.display_rows();
+    if app.marks.is_empty() {
+        app.visible_pids = None;
+    } else {
+        app.visible_pids = Some(rows.iter().map(|r| app.sample.processes[r.index].pid).collect());
+        // Docked under the table, so the rows do not jump down when the first one is marked.
+        Panel::bottom("mark-bar").show_separator_line(false).frame(Frame::NONE).show(ui, |ui| marks::mark_bar(ui, app, &rows, &palette()));
+    }
     if rows.is_empty() {
         let message = if app.refresh_inflight && app.sample.processes.is_empty() {
             "Reading processes…"
@@ -1582,7 +1651,8 @@ fn process_table(ui: &mut Ui, app: &mut ProcessApp, shown: &[Col]) {
         .striped(true)
         .resizable(true)
         .sense(Sense::click())
-        .cell_layout(Layout::left_to_right(Align::Center));
+        .cell_layout(Layout::left_to_right(Align::Center))
+        .column(Column::exact(marks::MARK_COL_W));
     for &col in shown {
         table = table.column(match col {
             Col::Name => Column::remainder().at_least(col.width()).resizable(false),
@@ -1600,9 +1670,17 @@ fn process_table(ui: &mut Ui, app: &mut ProcessApp, shown: &[Col]) {
     let frame_now = Instant::now();
     let mut select: Option<i32> = None;
     let mut toggle: Option<i32> = None;
+    let mut mark_click: Option<MarkClick> = None;
+    let (header_state, header_enabled) = app.header_box(&rows);
     let state_shown = shown.contains(&Col::State);
     table
         .header(ROW_HEIGHT, |mut header| {
+            header.col(|ui| {
+                let response = marks::mark_box(ui, header_state, header_enabled, &colors);
+                if header_enabled && response.on_hover_text("Mark every process shown that you may end").clicked() {
+                    mark_click = Some(MarkClick::Header);
+                }
+            });
             for &col in shown {
                 header_col(&mut header, app, col);
             }
@@ -1615,11 +1693,28 @@ fn process_table(ui: &mut Ui, app: &mut ProcessApp, shown: &[Col]) {
                 let selected = app.selected == Some(pid);
                 let ghost = app.gone_at.contains_key(&pid);
                 let fresh = app.new_at.contains_key(&pid);
+                let marked = app.is_marked(pid);
+                let refusal = app.mark_refusal(process);
                 row.set_selected(selected);
-                for (n, &col) in shown.iter().enumerate() {
+                row.col(|ui| {
+                    if (ghost || fresh || marked) && !selected {
+                        let (fill, edge) = if ghost { (colors.gone_fill, colors.danger) } else if marked { (colors.mark_fill, colors.accent) } else { (colors.new_fill, colors.accent) };
+                        tint_cell(ui, fill, edge, true);
+                    }
+                    let response = marks::mark_box(ui, if marked { marks::BoxState::Checked } else { marks::BoxState::Empty }, refusal.is_none(), &colors);
+                    if let Some(why) = refusal {
+                        if !ghost {
+                            response.on_hover_text(why);
+                        }
+                    } else if response.on_hover_text(if marked { "Unmark" } else { "Mark to end together with others" }).clicked() {
+                        mark_click = Some(MarkClick::Toggle(pid));
+                    }
+                });
+                for &col in shown {
                     row.col(|ui| {
-                        if (ghost || fresh) && !selected {
-                            tint_cell(ui, if ghost { colors.gone_fill } else { colors.new_fill }, if ghost { colors.danger } else { colors.accent }, n == 0);
+                        if (ghost || fresh || marked) && !selected {
+                            let (fill, edge) = if ghost { (colors.gone_fill, colors.danger) } else if marked { (colors.mark_fill, colors.accent) } else { (colors.new_fill, colors.accent) };
+                            tint_cell(ui, fill, edge, false);
                         }
                         let (peak, change) = if matches!(col, Col::Peak | Col::Growth) { (app.proc_history.peak(pid, frame_now), app.proc_history.memory_change(pid)) } else { (None, None) };
                         let cell = Cell { col, process, tree_row, colors: &colors, now, ghost, tree: app.tree, badge: !state_shown, peak, change };
@@ -1628,12 +1723,23 @@ fn process_table(ui: &mut Ui, app: &mut ProcessApp, shown: &[Col]) {
                         }
                     });
                 }
-                if row.response().clicked() && !ghost {
-                    select = Some(pid);
+                let response = row.response();
+                if response.clicked() && !ghost {
+                    let mods = response.ctx.input(|i| i.modifiers);
+                    if mods.command && refusal.is_none() {
+                        mark_click = Some(MarkClick::Toggle(pid));
+                    } else if mods.shift && refusal.is_none() {
+                        mark_click = Some(MarkClick::Range(pid));
+                    } else {
+                        select = Some(pid);
+                    }
                 }
             });
         });
-    if let Some(pid) = toggle {
+    if let Some(click) = mark_click {
+        // The checkbox sits inside the row: its click must not also highlight the row.
+        app.click_mark(click, &rows);
+    } else if let Some(pid) = toggle {
         if !app.collapsed.remove(&pid) {
             app.collapsed.insert(pid);
         }
@@ -1900,6 +2006,12 @@ fn detail_pane(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette) {
     };
     let lock_count = app.selected.map_or(0, |pid| app.sample.locks.iter().filter(|lock| lock.pid == pid).count());
     let locks_label = if app.selected.is_some() { format!("Locks {lock_count}") } else { "Locks".to_string() };
+    if app.pane == Pane::Marked {
+        marks::marked_tabs(ui, app, colors);
+        ui.separator();
+        marks::marked_pane(ui, app, colors);
+        return;
+    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         if tab(ui, "Process", app.pane == Pane::Process, None, colors).clicked() {
@@ -1927,6 +2039,7 @@ fn detail_pane(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette) {
         Pane::Process => process_pane(ui, app, colors),
         Pane::Files => files_pane(ui, app, colors),
         Pane::File => file_pane(ui, app, colors),
+        Pane::Marked => {}
     }
 }
 
@@ -2981,9 +3094,16 @@ mod tests {
             assert!(contrast(c.wait_text, c.wait_fill) >= 4.5, "{theme:?} disk wait badge");
             assert!(contrast(c.other_text, c.other_fill) >= 4.5, "{theme:?} other badges");
             // Row tints sit behind ordinary text.
-            for (name, fill) in [("new", c.new_fill), ("exited", c.gone_fill)] {
+            for (name, fill) in [("new", c.new_fill), ("exited", c.gone_fill), ("marked", c.mark_fill)] {
                 assert!(contrast(c.text, fill) >= 4.5, "{theme:?} text on the {name} tint");
                 assert!(contrast(c.muted, fill) >= 4.5, "{theme:?} muted text on the {name} tint");
+            }
+            // The marked bar and the result list: warning text on the marked fill, the tick in a checked box,
+            // and the result words on their fills.
+            assert!(contrast(c.warn, c.mark_fill) >= 4.5, "{theme:?} hidden-marks text on the marked bar: {:.2}", contrast(c.warn, c.mark_fill));
+            assert!(contrast(c.on_accent, c.accent) >= 4.5, "{theme:?} tick on a checked box");
+            for (name, ink, fill) in [("asked", c.ok, c.sev_clear), ("gone", c.muted, c.btn), ("skipped", c.block, c.sev_block), ("hidden", c.wait_text, c.wait_fill)] {
+                assert!(contrast(ink, fill) >= 4.5, "{theme:?} {name} word on its pill: {:.2}", contrast(ink, fill));
             }
         }
     }

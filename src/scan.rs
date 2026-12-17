@@ -1232,7 +1232,9 @@ fn clock_ticks() -> u64 {
 }
 
 fn current_euid() -> u32 {
-    unsafe { libc::geteuid() }
+    // Cached: the end rules are asked for every row of a long list on every frame.
+    static EUID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *EUID.get_or_init(|| unsafe { libc::geteuid() })
 }
 
 pub fn load_users() -> HashMap<u32, String> {
@@ -1250,22 +1252,88 @@ pub fn load_users() -> HashMap<u32, String> {
     users
 }
 
-pub fn stop_process(pid: i32, owner: u32) -> Result<(), String> {
+fn own_pid() -> i32 {
+    static PID: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *PID.get_or_init(|| std::process::id() as i32)
+}
+
+/// Why this process may not be ended from here, or None. One rule for the End button, for the
+/// checkboxes and for ending several together, so they can never disagree.
+pub fn end_refusal(pid: i32, owner: u32, kernel: bool) -> Option<&'static str> {
     if pid <= 1 {
-        return Err("That process cannot be ended from here.".into());
+        return Some("That process cannot be ended from here.");
     }
-    if pid == std::process::id() as i32 {
-        return Err("Lockscope will not end itself.".into());
+    if pid == own_pid() {
+        return Some("Lockscope will not end itself.");
+    }
+    if kernel {
+        return Some("Kernel threads cannot be ended.");
     }
     let euid = current_euid();
     if euid != 0 && owner != euid {
-        return Err("You can only end processes you own.".into());
+        return Some("You can only end processes you own.");
+    }
+    None
+}
+
+pub fn stop_process(pid: i32, owner: u32) -> Result<(), String> {
+    // Kernel threads are filtered by the caller of the batch path; the single End never offered them.
+    if let Some(why) = end_refusal(pid, owner, false) {
+        return Err(why.into());
     }
     let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
     if rc == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error().to_string())
+    }
+}
+
+/// What happened to one process of a batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndOutcome {
+    /// SIGTERM was sent: the process was asked to quit.
+    Asked,
+    /// The process had already exited.
+    Gone,
+    /// The pid now belongs to a different (later started) process than the one that was marked.
+    /// Nothing was sent.
+    Reused,
+    /// The rules forbid ending it (not yours, kernel thread, Lockscope itself). Nothing was sent.
+    Refused(String),
+    /// The kernel refused the signal.
+    Failed(String),
+}
+
+/// Start time of a process in clock ticks since boot; None when it no longer exists.
+pub fn process_start_ticks(pid: i32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat_times(&stat).map(|(_, _, start)| start)
+}
+
+/// Ask one marked process to quit (SIGTERM, never anything stronger). `started` is the start time seen
+/// when the row was marked: if the pid has been handed to a newer process since, nothing is sent.
+pub fn end_marked(pid: i32, owner: u32, kernel: bool, started: Option<u64>) -> EndOutcome {
+    if let Some(why) = end_refusal(pid, owner, kernel) {
+        return EndOutcome::Refused(why.into());
+    }
+    // Without the start time seen when it was marked, a reused pid could not be told apart.
+    let Some(started) = started else {
+        return EndOutcome::Refused("Its start time was not known, so it cannot be told apart from a later process with the same pid.".into());
+    };
+    match process_start_ticks(pid) {
+        None => return EndOutcome::Gone,
+        Some(now) if started != now => return EndOutcome::Reused,
+        Some(_) => {}
+    }
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+        return EndOutcome::Asked;
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        EndOutcome::Gone
+    } else {
+        EndOutcome::Failed(err.to_string())
     }
 }
 
@@ -1767,6 +1835,62 @@ bad line
 
         drop(file);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- ending several processes: tested on `sleep` children this test started itself, by pid.
+
+    fn sleeper() -> std::process::Child {
+        std::process::Command::new("sleep").arg("60").spawn().expect("sleep")
+    }
+
+    #[test]
+    fn a_marked_process_is_asked_to_quit_with_sigterm_only() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = sleeper();
+        let pid = child.id() as i32;
+        let started = process_start_ticks(pid);
+        assert!(started.is_some(), "a live process has a start time");
+        assert_eq!(end_marked(pid, current_euid(), false, started), EndOutcome::Asked);
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "ended by SIGTERM, not SIGKILL");
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_touched() {
+        let mut child = sleeper();
+        let pid = child.id() as i32;
+        let wrong = process_start_ticks(pid).map(|t| t + 5);
+        assert_eq!(end_marked(pid, current_euid(), false, wrong), EndOutcome::Reused);
+        // Still running: nothing was sent.
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn an_exited_process_is_reported_gone_not_failed() {
+        let mut child = sleeper();
+        let pid = child.id() as i32;
+        let started = process_start_ticks(pid);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(end_marked(pid, current_euid(), false, started), EndOutcome::Gone);
+    }
+
+    #[test]
+    fn the_rules_refuse_before_any_signal_is_sent() {
+        let me = std::process::id() as i32;
+        let euid = current_euid();
+        assert!(matches!(end_marked(1, euid, false, None), EndOutcome::Refused(_)), "pid 1");
+        assert!(matches!(end_marked(4242, euid, false, None), EndOutcome::Refused(_)), "no start time recorded: cannot rule out a reused pid");
+        assert!(matches!(end_marked(me, euid, false, None), EndOutcome::Refused(_)), "Lockscope itself");
+        assert!(matches!(end_marked(4242, euid, true, None), EndOutcome::Refused(_)), "kernel thread");
+        if euid != 0 {
+            assert!(matches!(end_marked(4242, euid + 1, false, None), EndOutcome::Refused(_)), "someone else's");
+            assert_eq!(end_refusal(4242, euid + 1, false), Some("You can only end processes you own."));
+        }
+        assert_eq!(end_refusal(4242, euid, false), None);
+        assert!(stop_process(1, euid).is_err(), "the single End uses the same rule");
     }
 
     fn assert_hold_and_lock_found(dir: &Path) {
