@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::advice::{self, Asker, Owner};
 use crate::metrics::{fd_survey, gpu_usage, ClientKey, DrmClient, MetricSample, Sampler};
 use crate::ports::{self, Listener};
+use crate::space::{self, SpaceReport};
 use crate::users::{self, UsersQuery, UsersReport};
 use crate::model::{
     explain, explain_mount, format_age, Access, FileReport, FileTarget, HoldKind, Holder, KernelLock, MappedFile, MountInfo,
@@ -34,6 +36,8 @@ pub enum Request {
     Locks,
     /// Every TCP and UDP socket, with the process behind each where it can be read.
     Network,
+    /// Deleted files that a process still keeps open, and the space they take.
+    Space,
 }
 
 #[derive(Debug)]
@@ -45,6 +49,7 @@ pub enum Update {
     Users(Box<UsersReport>),
     Locks(Box<LocksReport>),
     Network(Box<NetReport>),
+    Space(Box<SpaceReport>),
 }
 
 /// What the previous snapshot saw, so the next one can turn counters into rates.
@@ -95,6 +100,18 @@ pub fn serve(rx: Receiver<Request>, tx: Sender<Update>) {
             Request::Users(query) => Update::Users(Box::new(read_users_report(&query))),
             Request::Locks => Update::Locks(Box::new(read_locks_report(&users))),
             Request::Network => Update::Network(Box::new(read_network_report())),
+            Request::Space => {
+                // Asking for sizes can wait on a slow disk, so it gets its own thread too. The window
+                // asks again only after an answer, so at most one is running.
+                let (names, answer) = (users.clone(), tx.clone());
+                let spawned = std::thread::Builder::new().name("deleted-files".into()).spawn(move || {
+                    let _ = answer.send(Update::Space(Box::new(read_space_report(&names))));
+                });
+                if spawned.is_ok() {
+                    continue;
+                }
+                Update::Space(Box::new(SpaceReport { error: Some("The list could not be read.".into()), ..Default::default() }))
+            }
             Request::Inspect(id, paths) => {
                 // A file check stats paths that can sit on a dead network mount. It runs on its own
                 // thread so a stuck drive cannot freeze the snapshot, users, locks and network reads.
@@ -373,7 +390,111 @@ pub fn read_process_files(pid: i32) -> ProcessFiles {
     ProcessFiles { pid, open, mapped: read_maps(pid), error, service }
 }
 
+/// Who is asking, for the advice under an answer.
+pub fn asker() -> Asker {
+    Asker { uid: current_euid(), pid: own_pid() }
+}
+
+/// A process with the service, container or app it runs in.
+fn read_owner(pid: i32, users: &HashMap<u32, String>) -> Owner {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let (user, process) = pid_label(pid, users);
+    let unit = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok().and_then(|t| advice::unit_from_cgroup(&t));
+    // A process that is gone reads as nobody's, never as root's.
+    let uid = if status.is_empty() { u32::MAX } else { uids(&status).0 };
+    let prompt = advice::is_shell(&process) && has_terminal(pid) && waits_for_commands(&fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default());
+    Owner { pid, process, user, uid, kernel: field(&status, "Kthread").is_some_and(|v| v == "1"), prompt, unit }
+}
+
+/// The process has a controlling terminal (field 7 of `/proc/<pid>/stat`).
+fn has_terminal(pid: i32) -> bool {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(4)?.parse::<i64>().ok()).is_some_and(|tty| tty != 0)
+}
+
+/// A shell started without a script or a `-c` command.
+fn waits_for_commands(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|b| *b == 0).skip(1).filter(|a| !a.is_empty());
+    while let Some(arg) = args.next() {
+        match arg {
+            b"--init-file" | b"--rcfile" => {
+                args.next();
+            }
+            [b'-', b'-', ..] => {}
+            [b'-', flags @ ..] if !flags.contains(&b'c') => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The device of the filesystem that `path` is on, by the mount table of one process: the longest
+/// mount point above the path, and of several on one point the last.
+fn device_at(mountinfo: &str, path: &Path) -> Option<(u32, u32)> {
+    let mut best: Option<(usize, (u32, u32))> = None;
+    for line in mountinfo.lines() {
+        let f: Vec<&str> = line.split_whitespace().take(5).collect();
+        let [_, _, dev, _, point] = f[..] else { continue };
+        let point = unescape_mount(point);
+        let Some((Ok(major), Ok(minor))) = dev.split_once(':').map(|(a, b)| (a.parse(), b.parse())) else { continue };
+        if path.starts_with(&point) && best.is_none_or(|(len, _)| point.len() >= len) {
+            best = Some((point.len(), (major, minor)));
+        }
+    }
+    best.map(|(_, dev)| dev)
+}
+
+/// Whether a path printed by a process means the same place here. A container or sandbox has its own
+/// mount table: its `/data` can be another disk than ours.
+struct SamePlace {
+    /// Our table and theirs, only when they differ.
+    tables: Option<(String, String)>,
+}
+
+impl SamePlace {
+    fn of(pid: i32) -> Self {
+        let space = |who: &str| fs::read_link(format!("/proc/{who}/ns/mnt")).ok();
+        let tables = match (space("self"), space(&pid.to_string())) {
+            (Some(ours), Some(theirs)) if ours != theirs => {
+                let read = |who: &str| fs::read_to_string(format!("/proc/{who}/mountinfo")).unwrap_or_default();
+                Some((read("self"), read(&pid.to_string())))
+            }
+            _ => None,
+        };
+        Self { tables }
+    }
+
+    fn holds(&self, raw: &str) -> bool {
+        let path = Path::new(raw.trim_end_matches(DELETED_SUFFIX));
+        self.tables.as_ref().is_none_or(|(ours, theirs)| device_at(ours, path).is_some_and(|dev| device_at(theirs, path) == Some(dev)))
+    }
+}
+
+pub fn read_space_report(users: &HashMap<u32, String>) -> SpaceReport {
+    space::read_space_report(asker(), |pid| read_owner(pid, users))
+}
+
 pub fn inspect_path(path: &Path, users: &HashMap<u32, String>) -> Result<FileReport, String> {
+    inspect_path_except(path, users, &[])
+}
+
+/// This process and the `sudo` that started it: they leave with the answer, so they hold nothing.
+pub fn own_command_pids() -> Vec<i32> {
+    let mut out = vec![own_pid()];
+    let mut at = own_pid();
+    while let Ok(status) = fs::read_to_string(format!("/proc/{at}/status")) {
+        let Some(parent) = field(&status, "PPid").and_then(|s| s.parse::<i32>().ok()).filter(|p| *p > 1) else { break };
+        let name = fs::read_to_string(format!("/proc/{parent}/comm")).unwrap_or_default();
+        if !matches!(name.trim(), "sudo" | "doas" | "pkexec") {
+            break;
+        }
+        out.push(parent);
+        at = parent;
+    }
+    out
+}
+
+pub fn inspect_path_except(path: &Path, users: &HashMap<u32, String>, leave_out: &[i32]) -> Result<FileReport, String> {
     let meta = fs::metadata(path).map_err(|err| unreadable_text(path, &err))?;
     let display = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dev = meta.dev();
@@ -393,6 +514,9 @@ pub fn inspect_path(path: &Path, users: &HashMap<u32, String>) -> Result<FileRep
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
             continue;
         };
+        if leave_out.contains(&pid) {
+            continue;
+        }
         match holders_for_pid(pid, (dev, (major, minor)), ino, is_dir, mount.is_some(), &display, users, &mounts) {
             Ok(hit) => {
                 holders.extend(hit.holders);
@@ -425,11 +549,15 @@ pub fn inspect_path(path: &Path, users: &HashMap<u32, String>) -> Result<FileRep
 
     holders.sort_by(|a, b| a.process.cmp(&b.process).then(a.pid.cmp(&b.pid)));
     let verdict = if mount.is_some() { explain_mount(&holders, hidden, mount.as_ref().map(|m| m.submounts.as_slice()).unwrap_or(&[])) } else { explain(is_dir, &holders, hidden) };
+    let display = display.display().to_string();
+    let checked = advice::Checked { path: &display, is_dir, submounts: mount.as_ref().map(|m| m.submounts.as_slice()), hidden };
+    let steps = advice::report_steps(&checked, &holders, asker(), |h| read_owner(h.pid, users));
     Ok(FileReport {
-        target: FileTarget { display: display.display().to_string(), is_dir, mount },
+        target: FileTarget { display, is_dir, mount },
         holders,
         hidden_processes: hidden,
         verdict,
+        steps,
     })
 }
 
@@ -462,6 +590,7 @@ fn holders_for_pid(
     let process = display_name(field(&status, "Name").unwrap_or("?"), &read_cmdline(pid), kernel);
     let mut found = Vec::new();
     let mut inodes = Vec::new();
+    let place = if is_dir { SamePlace::of(pid) } else { SamePlace { tables: None } };
 
     if !is_mount {
         // (A drive is checked by link text below: stat() could hang on a stuck mount.)
@@ -474,17 +603,17 @@ fn holders_for_pid(
     if is_mount {
         // Unmounting is refused for a process anywhere inside the drive, not only at its top.
         if let Ok(cwd) = fs::read_link(format!("/proc/{pid}/cwd")) {
-            if at_or_inside(&cwd.to_string_lossy(), dir_path) {
+            if at_or_inside(&cwd.to_string_lossy(), dir_path) && place.holds(&cwd.to_string_lossy()) {
                 found.push(holder(pid, &user, &process, HoldKind::WorkingDirectory));
             }
         }
         if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
-            if at_or_inside(&exe.to_string_lossy(), dir_path) {
+            if at_or_inside(&exe.to_string_lossy(), dir_path) && place.holds(&exe.to_string_lossy()) {
                 found.push(holder(pid, &user, &process, HoldKind::RunningExecutable));
             }
         }
         let already_running = found.iter().any(|h| matches!(h.kind, HoldKind::RunningExecutable));
-        if let Some(mapped) = read_map_entries(pid).into_iter().find(|m| path_is_inside(&m.path, dir_path)) {
+        if let Some(mapped) = read_map_entries(pid).into_iter().find(|m| path_is_inside(&m.path, dir_path) && place.holds(&m.path)) {
             if !(already_running && mapped.perms.contains('x')) {
                 found.push(holder(pid, &user, &process, HoldKind::Mapped { perms: mapped.perms }));
             }
@@ -509,7 +638,7 @@ fn holders_for_pid(
                     // No stat() here: on a hung network or FUSE mount it would block the scanner
                     // thread, and a busy drive is exactly when that happens. The link text is enough.
                     let raw = fs::read_link(&link_path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                    if at_or_inside(&raw, dir_path) {
+                    if at_or_inside(&raw, dir_path) && place.holds(&raw) {
                         let deleted = raw.ends_with(DELETED_SUFFIX);
                         found.push(holder(pid, &user, &process, HoldKind::Open { fd, access: read_access(pid, fd), deleted }));
                     }
@@ -518,7 +647,7 @@ fn holders_for_pid(
                 let Ok(meta) = fs::metadata(&link_path) else { continue };
                 let inode_hit = meta.dev() == dev && meta.ino() == ino;
                 let raw = fs::read_link(&link_path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-                let inside = is_dir && path_is_inside(&raw, dir_path);
+                let inside = is_dir && path_is_inside(&raw, dir_path) && place.holds(&raw);
                 if !inode_hit && !inside {
                     continue;
                 }
@@ -626,7 +755,7 @@ fn submounts_of(text: &str, path: &Path) -> Vec<String> {
 }
 
 /// mountinfo writes a space as `\040`, a tab as `\011`, a newline as `\012` and a backslash as `\134`.
-fn unescape_mount(raw: &str) -> String {
+pub fn unescape_mount(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -773,11 +902,26 @@ pub fn read_network_report() -> NetReport {
                 (*pid, name)
             });
             let mine = socket.uid == me;
-            NetRow { socket, owner, mine }
+            let steps = match &owner {
+                Some((pid, _)) if socket.is_listening() => port_steps(*pid, socket.local_port),
+                _ => Vec::new(),
+            };
+            NetRow { socket, owner, mine, steps }
         })
         .collect();
     rows.sort_by_cached_key(|r| (std::cmp::Reverse(r.mine), r.owner.as_ref().map(|(_, n)| n.to_lowercase()).unwrap_or_else(|| "~".into()), r.socket.proto, r.socket.local_port, r.socket.inode));
     NetReport { rows, error: None }
+}
+
+/// How to free a port. The owner's user is given as a number: this list does not name accounts.
+fn port_steps(pid: i32, port: u16) -> Vec<advice::Step> {
+    let mut owner = read_owner(pid, &HashMap::new());
+    if owner.uid == 0 {
+        owner.user = "root".into();
+    } else {
+        owner.user = format!("uid {}", owner.user);
+    }
+    advice::port_steps(&owner, port, asker())
 }
 
 /// Who a lock belongs to, as far as it can be read.
@@ -853,7 +997,7 @@ fn fd_paths(pid: i32, wanted: &[DevIno], mounts: &MountDevs) -> Option<HashMap<D
 }
 
 /// `/proc/<pid>/fdinfo/<fd>`: the mount id and inode of the open file (`mnt_id:` and `ino:`).
-fn parse_fdinfo(text: &str) -> Option<(u64, u64)> {
+pub fn parse_fdinfo(text: &str) -> Option<(u64, u64)> {
     let value = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)).and_then(|v| v.trim().parse::<u64>().ok());
     Some((value("mnt_id:")?, value("ino:")?))
 }
@@ -1343,6 +1487,29 @@ mod tests {
 
     use super::*;
     use crate::model::format_range;
+
+    #[test]
+    fn a_path_in_a_container_counts_only_when_it_is_the_same_disk() {
+        let ours = "1 0 0:30 / / rw - btrfs /dev/a rw\n2 1 8:1 / /data rw - ext4 /dev/b rw\n";
+        let same = "9 0 0:99 / / rw - overlay o rw\n8 9 8:1 / /data rw - ext4 /dev/b rw\n";
+        let own = "9 0 0:99 / / rw - overlay o rw\n8 9 0:77 / /data rw - tmpfs t rw\n";
+        let at = |theirs: &str| SamePlace { tables: Some((ours.into(), theirs.into())) };
+        assert!(at(same).holds("/data/x (deleted)") && !at(own).holds("/data/x"));
+        assert!(!at(same).holds("/etc/hosts") && !at("").holds("/data/x"));
+        assert!(SamePlace { tables: None }.holds("/anything"));
+        assert_eq!(device_at("1 0 8:1 / /data rw\n2 0 8:2 / /data rw\n", Path::new("/data/a")), Some((8, 2)), "the last mount is on top");
+        assert_eq!(device_at(ours, Path::new("/database")), Some((0, 30)), "a longer name is not inside");
+    }
+
+    #[test]
+    fn a_shell_with_a_script_or_a_command_is_not_waiting_for_input() {
+        for yes in [&b"-bash\0"[..], b"bash\0--login\0-i\0", b"/bin/bash\0--init-file\0/x/shell.sh\0"] {
+            assert!(waits_for_commands(yes));
+        }
+        for no in [&b"bash\0backup.sh\0"[..], b"sh\0-c\0make\0", b"bash\0-lc\0make\0"] {
+            assert!(!waits_for_commands(no));
+        }
+    }
 
     #[test]
     fn a_process_waiting_behind_a_lock_is_marked_and_kept_out_of_the_held_list() {

@@ -356,6 +356,10 @@ pub(super) fn net_pane(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette) {
                 let text = || net_text(&row, summary.as_deref().unwrap_or("Owner not readable"), copy_text::now_secs());
                 copy_text::copy_button(ui, app, text);
             });
+            // Only for the socket that was picked, not for a stand-in after it closed.
+            if app.net_sel == Some(row.socket.inode) {
+                space_view::steps_card(ui, app, &row.steps, colors);
+            }
             if row.owner.is_none() {
                 note(ui, colors, no_owner_note(app.sample.is_root));
             }
@@ -402,9 +406,9 @@ mod tests {
         let mut app = ProcessApp::with_channels(cmd, events);
         app.net_ready = true;
         app.net.rows = vec![
-            NetRow { socket: socket(Proto::Tcp, 0x01, 48122, "142.250.1.1", 443, 10, 1000), owner: Some((77, "firefox".into())), mine: true },
-            NetRow { socket: socket(Proto::Tcp, 0x0A, 8080, "0.0.0.0", 0, 11, 1000), owner: Some((90, "node".into())), mine: true },
-            NetRow { socket: socket(Proto::Tcp, 0x0A, 22, "0.0.0.0", 0, 12, 0), owner: None, mine: false },
+            NetRow { socket: socket(Proto::Tcp, 0x01, 48122, "142.250.1.1", 443, 10, 1000), owner: Some((77, "firefox".into())), mine: true, steps: vec![] },
+            NetRow { socket: socket(Proto::Tcp, 0x0A, 8080, "0.0.0.0", 0, 11, 1000), owner: Some((90, "node".into())), mine: true, steps: vec![] },
+            NetRow { socket: socket(Proto::Tcp, 0x0A, 22, "0.0.0.0", 0, 12, 0), owner: None, mine: false, steps: vec![] },
         ];
         app
     }

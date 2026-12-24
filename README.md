@@ -17,9 +17,37 @@ A Linux desktop app for the moment you hit *text file busy*, *target is busy* or
 | Who is on port 8080? | Type `:8080` in the search box. |
 | Who is waiting on a lock? | **Locks** tab, filter **Waiting**. |
 | Who is talking to what? | **Network** tab: every TCP and UDP socket with its process. |
+| The disk is full, but where? | **Deleted** tab: files that were deleted but still take up space, and who holds them. |
+| What should I do about it? | **What you can do next**, under the answer: the command to copy, such as `systemctl stop nginx.service`. |
 | What just spiked? | The last minute of CPU and memory per process; sort by **CPU peak** or **Mem change**. |
 
 ![Who holds this file](docs/screenshots/who-holds-this-file.png)
+
+## In a terminal
+
+The same answers work over SSH and on servers without a desktop:
+
+```bash
+lockscope who /mnt/usb         # who holds a file, folder or drive
+lockscope port 8080            # who listens on a port
+lockscope locks --waiting      # locks that something is waiting for
+lockscope deleted              # deleted files that still take up space
+```
+
+```
+$ lockscope port 80
+Port 80 is in use:
+  PID   PROCESS  ACCOUNT  PROTO  ADDRESS
+  1204  nginx    root     TCP    0.0.0.0:80
+
+What you can do next:
+  - nginx (pid 1204) runs as the nginx service. Stop the service, not just the process: systemd may start a process again.
+      sudo systemctl stop nginx.service
+  - To see what nginx was doing:
+      sudo journalctl -u nginx.service -n 50
+```
+
+Use `sudo` to include other users' processes. Add `--json` for scripts. Exit codes: `0` found something, `1` found nothing, `2` could not answer, `3` found nothing but some processes could not be read. These commands only read; none of them ends or changes anything.
 
 ## Install
 
@@ -48,12 +76,20 @@ A mistyped path gets a "did you mean" when exactly one name in that folder is cl
 
 ![Waiting locks](docs/screenshots/waiting-locks.png)
 
+## What you can do next
+
+Under an answer, Lockscope lists the steps that fit what it found, with a **Copy** button for each command: stop the systemd service or the container instead of its process, leave the folder in that terminal, unmount inner drives first. It only shows commands and never runs them. For services your login, network or containers depend on it suggests a look (`systemctl status`), not a stop. Read a command before you run it.
+
 ## Views
 
 - **Processes**: name, PID, user, CPU, GPU, memory, disk and locks. Flat or **Tree** (a collapsed branch shows the combined CPU below it). New and exited processes are tinted for 3 s. The right pane shows a process's full command, parent, systemd unit, listening ports, CPU and memory history, and its **Open** files, **Locks** and **Mapped** files. **Columns** adds State, virtual and shared memory, separate disk read/write, Command, Started, Threads, Nice, Ports, CPU peak and Mem change.
 - **Ending several processes**: tick the box in front of each row (the box in the header ticks every row shown), or Ctrl+click a row, or Shift+click for a run. In Tree view, ticking a closed branch marks the processes inside it that you may end. The marked list opens in the right pane, then **End N processes** shows one confirm that names every process and ends with a result per process. Rows you may not end (other users', pid 1, Lockscope itself, kernel threads) have a dashed box and say why on hover. A plain click only inspects a row and never changes the marks.
 - **Locks**: every locked file on the machine, who holds it and who waits. The kernel names a lock by device and inode; the path is shown when the holder's open files are readable, otherwise you see the device and inode.
 - **Network**: sockets filtered by *All*, *Listening* or *Connected*, searchable by program, address, port or service. Addresses are numbers only; Lockscope looks nothing up.
+- **Deleted**: files whose name is gone but whose space is not, because a program still has them open. Biggest first, with the total on disk. Not counted: files kept only by a memory map (old libraries after an update), swap and loop files. Files on network drives are listed without a size.
+
+![Deleted files that still take up space](docs/screenshots/deleted-files.png)
+
 - **Performance**: live graphs of the last 60 s for CPU (total and per core), memory, GPU, disk and network. Missing data says "Not available on this machine"; it never draws zeros.
 - **Users**: one row per user with sessions, processes, resources and limits. Tabs for Overview, Sessions, Privileges (sudo and setuid processes, extra capabilities, listeners open beyond this computer) and Limits (process and open-file limits, amber from 80 %, red from 95 %). System accounts are hidden until you turn them on.
 
@@ -68,7 +104,7 @@ A mistyped path gets a "did you mean" when exactly one name in that folder is cl
 | **Ctrl+K** | Command palette: jump to a view, a process, a pid or a port |
 | **Ctrl+L** | Focus the path box |
 | **Ctrl+F** or `/` | Search |
-| `U` `L` `N` | Users, Locks, Network |
+| `U` `L` `N` `D` | Users, Locks, Network, Deleted |
 | `T` / `C` | Tree / Columns |
 | `X` | Mark or unmark the highlighted row |
 | **Shift+↑** / **Shift+↓** | Mark rows as the highlight moves |

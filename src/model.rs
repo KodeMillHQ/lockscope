@@ -132,6 +132,8 @@ pub struct NetRow {
     pub owner: Option<(i32, String)>,
     /// The socket was created by your user.
     pub mine: bool,
+    /// What to do to free the port. Only for a listening socket with a known owner.
+    pub steps: Vec<crate::advice::Step>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -245,6 +247,8 @@ pub struct FileReport {
     pub holders: Vec<Holder>,
     pub hidden_processes: u32,
     pub verdict: Verdict,
+    /// What to do about it, in order. Lockscope only shows these; it never runs them.
+    pub steps: Vec<crate::advice::Step>,
 }
 
 /// The verdict for a dropped mount point: can this drive be unmounted? A drive is busy while a

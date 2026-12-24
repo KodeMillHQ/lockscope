@@ -257,18 +257,18 @@ pub fn parse_sockets(text: &str, proto: Proto) -> Vec<Socket> {
     out
 }
 
-/// Every socket, or None when none of the four tables could be read (so the view can say so
-/// instead of claiming nothing is open).
+/// Every socket, or None when the TCP or UDP table could not be read (so the view can say so
+/// instead of claiming nothing is open). The IPv6 tables are missing where IPv6 is off.
 pub fn read_sockets() -> Option<Vec<Socket>> {
     let mut all = Vec::new();
-    let mut any = false;
     for (file, proto) in [("tcp", Proto::Tcp), ("tcp6", Proto::Tcp), ("udp", Proto::Udp), ("udp6", Proto::Udp)] {
-        if let Ok(text) = fs::read_to_string(format!("/proc/net/{file}")) {
-            any = true;
-            all.extend(parse_sockets(&text, proto));
+        match fs::read_to_string(format!("/proc/net/{file}")) {
+            Ok(text) => all.extend(parse_sockets(&text, proto)),
+            Err(_) if file.ends_with('6') => {}
+            Err(_) => return None,
         }
     }
-    any.then_some(all)
+    Some(all)
 }
 
 /// The usual service on a port, from a short fixed table inside the app (never /etc/services).
