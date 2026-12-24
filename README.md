@@ -58,6 +58,12 @@ sudo dnf install ./lockscope-*.rpm      # Fedora
 sudo apt install ./lockscope_*.deb      # Debian, Ubuntu
 ```
 
+On a server you can leave out the graphics libraries; the terminal commands do not need them:
+
+```bash
+sudo apt install --no-install-recommends ./lockscope_*.deb
+```
+
 Or build from source (Rust 1.85+; Fedora: `sudo dnf install cargo`):
 
 ```bash

@@ -68,8 +68,8 @@ Priority: optional
 Architecture: $ARCH
 Installed-Size: $SIZE
 Maintainer: KodeMill
-Depends: libc6, libgcc-s1, libxkbcommon0, libegl1 | libgl1, hicolor-icon-theme
-Recommends: libwayland-client0, libx11-6, libxcursor1, libxi6
+Depends: libc6, libgcc-s1
+Recommends: libxkbcommon0, libegl1 | libgl1, hicolor-icon-theme, libwayland-client0, libx11-6, libxcursor1, libxi6
 Replaces: process-viewer (<< 0.6.0)
 Conflicts: process-viewer (<< 0.6.0)
 Description: See who runs what, and who is holding a file
