@@ -15,6 +15,7 @@ pub(super) enum Command {
     Users,
     Locks,
     Network,
+    Deleted,
     Performance,
     CheckFile,
     Pause,
@@ -29,11 +30,12 @@ pub(super) enum Command {
 }
 
 impl Command {
-    const ALL: [Command; 15] = [
+    const ALL: [Command; 16] = [
         Command::Processes,
         Command::Users,
         Command::Locks,
         Command::Network,
+        Command::Deleted,
         Command::Performance,
         Command::CheckFile,
         Command::Pause,
@@ -53,6 +55,7 @@ impl Command {
             Self::Users => "Go to Users",
             Self::Locks => "Go to Locks",
             Self::Network => "Go to Network",
+            Self::Deleted => "Go to Deleted files",
             Self::Performance => "Go to Performance",
             Self::CheckFile => "Check a file…",
             Self::Pause if live => "Pause live updates",
@@ -74,6 +77,7 @@ impl Command {
             Self::Users => "U",
             Self::Locks => "L",
             Self::Network => "N",
+            Self::Deleted => "D",
             Self::CheckFile => "Ctrl L",
             Self::Pause => "Space",
             Self::Settings => "Ctrl ,",
@@ -153,6 +157,7 @@ impl ProcessApp {
             Command::Users => self.show_view(View::Users),
             Command::Locks => self.show_view(View::Locks),
             Command::Network => self.show_view(View::Network),
+            Command::Deleted => self.show_view(View::Deleted),
             Command::Performance => self.show_view(View::Performance),
             Command::CheckFile => self.focus_path = true,
             Command::Pause => self.toggle_live(),
@@ -168,6 +173,7 @@ impl ProcessApp {
                     View::Users => self.request_users(),
                     View::Locks => self.request_locks(),
                     View::Network => self.request_network(),
+                    View::Deleted => self.request_space(),
                     View::Performance => self.refresh_metrics(),
                     View::Processes => {}
                 }
@@ -364,7 +370,7 @@ const SHORTCUTS: [(&str, &[(&str, &[&str])]); 3] = [
             ("Mark every process shown", &["Ctrl", "A"]),
         ],
     ),
-    ("Views", &[("Users", &["U"]), ("Locks", &["L"]), ("Network", &["N"]), ("Clear a file check or the marks", &["Esc"])]),
+    ("Views", &[("Users", &["U"]), ("Locks", &["L"]), ("Network", &["N"]), ("Deleted files", &["D"]), ("Clear a file check or the marks", &["Esc"])]),
 ];
 
 fn key_chip(ui: &mut Ui, text: &str, colors: &Palette) {

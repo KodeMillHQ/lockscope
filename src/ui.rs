@@ -35,6 +35,7 @@ mod copy_text;
 mod locks_view;
 mod marks;
 mod network_view;
+mod space_view;
 mod palette_view;
 mod settings_view;
 mod users_view;
@@ -230,6 +231,8 @@ enum View {
     Users,
     Locks,
     Network,
+    /// Deleted files that still take up space.
+    Deleted,
     Performance,
 }
 
@@ -343,6 +346,15 @@ pub struct ProcessApp {
     net_filter: NetFilter,
     net_sel: Option<u64>,
     net_tab: NetTab,
+    /// The Deleted view.
+    space: crate::space::SpaceReport,
+    space_inflight: bool,
+    space_ready: bool,
+    space_at: Instant,
+    space_query: String,
+    space_sel: Option<crate::space::SpaceKey>,
+    /// The command last copied from a "What you can do next" card.
+    copied_command: Option<(String, Instant)>,
     locks_inflight: bool,
     locks_ready: bool,
     locks_at: Instant,
@@ -477,6 +489,13 @@ impl ProcessApp {
             net_filter: NetFilter::All,
             net_sel: None,
             net_tab: NetTab::Connection,
+            space: Default::default(),
+            space_inflight: false,
+            space_ready: false,
+            space_at: Instant::now(),
+            space_query: String::new(),
+            space_sel: None,
+            copied_command: None,
             locks_inflight: false,
             locks_ready: false,
             locks_at: Instant::now(),
@@ -523,6 +542,7 @@ impl ProcessApp {
         self.keep_users_fresh();
         self.keep_locks_fresh();
         self.keep_net_fresh();
+        self.keep_space_fresh();
         self.keep_check_fresh();
         self.keep_alerts_fresh();
         self.update_alerts();
@@ -575,7 +595,12 @@ impl ProcessApp {
                     self.net_at = Instant::now();
                     self.net_ready = true;
                     self.net = *report;
+                    // Pinned once, so the pane (and the commands in it) does not follow whatever is on top.
+                    if self.net_sel.is_none() {
+                        self.net_sel = self.visible_net().first().map(|r| r.socket.inode);
+                    }
                 }
+                Update::Space(report) => self.take_space(*report),
                 Update::Metrics(sample) => {
                     self.metrics_inflight = false;
                     if self.discard_metric {
@@ -702,6 +727,9 @@ impl ProcessApp {
         if view == View::Network {
             self.request_network();
         }
+        if view == View::Deleted {
+            self.request_space();
+        }
         if view == View::Performance {
             // Graphs cover the time the view is open, starting empty.
             self.history = History::default();
@@ -789,6 +817,9 @@ impl ProcessApp {
             if self.view == View::Network {
                 self.request_network();
             }
+            if self.view == View::Deleted {
+                self.request_space();
+            }
             if self.view == View::Performance {
                 self.refresh_metrics();
             }
@@ -824,6 +855,9 @@ impl ProcessApp {
         if pressed(Key::N) {
             self.show_view(View::Network);
         }
+        if pressed(Key::D) {
+            self.show_view(View::Deleted);
+        }
         if palette_view::question_mark_typed(ctx) {
             self.help_open = true;
         }
@@ -848,6 +882,18 @@ impl ProcessApp {
             }
             if pressed(Key::ArrowUp) {
                 self.move_net(-1);
+            }
+            return;
+        }
+        if self.view == View::Deleted {
+            if pressed(Key::Slash) {
+                self.focus_search = true;
+            }
+            if pressed(Key::ArrowDown) {
+                self.move_space(1);
+            }
+            if pressed(Key::ArrowUp) {
+                self.move_space(-1);
             }
             return;
         }
@@ -1200,6 +1246,16 @@ impl eframe::App for ProcessApp {
                     .frame(Frame::new().fill(colors.bg).inner_margin(Margin::symmetric(8, 0)))
                     .show(ui, |ui| network_view::net_table(ui, self, &colors));
             }
+            View::Deleted => {
+                Panel::right("pane")
+                    .exact_size(pane_w)
+                    .resizable(false)
+                    .frame(Frame::new().fill(colors.panel))
+                    .show(ui, |ui| space_view::space_pane(ui, self, &colors));
+                CentralPanel::default()
+                    .frame(Frame::new().fill(colors.bg).inner_margin(Margin::symmetric(8, 0)))
+                    .show(ui, |ui| space_view::space_table(ui, self, &colors));
+            }
             View::Performance => {
                 CentralPanel::default()
                     .frame(Frame::new().fill(colors.bg).inner_margin(Margin::same(12)))
@@ -1275,13 +1331,13 @@ fn chip(ui: &mut Ui, label: &str, on: &mut bool, colors: &Palette) -> egui::Resp
     response
 }
 
-fn view_switch(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette) {
+fn view_switch(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette, narrow: bool) {
     Frame::new()
         .stroke(Stroke::new(1.0, colors.line))
         .corner_radius(CornerRadius::same(9))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            for (view, label) in [(View::Processes, "Processes"), (View::Users, "Users"), (View::Locks, "Locks"), (View::Network, "Network"), (View::Performance, "Performance")] {
+            for (view, label) in [(View::Processes, "Processes"), (View::Users, "Users"), (View::Locks, "Locks"), (View::Network, "Network"), (View::Deleted, "Deleted"), (View::Performance, if narrow { "Perf" } else { "Performance" })] {
                 let on = app.view == view;
                 let text = RichText::new(label).color(if on { Color32::WHITE } else { colors.muted });
                 let button = egui::Button::new(if on { text.strong() } else { text })
@@ -1296,7 +1352,11 @@ fn view_switch(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette) {
 
 /// The Live chip. Turning it off pauses the list (and the graphs); it turns amber so a frozen list is obvious.
 fn live_chip(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette) {
-    let every = if app.view == View::Performance { SAMPLE_EVERY_SECS } else { REFRESH_EVERY_SECS };
+    let every = match app.view {
+        View::Performance => SAMPLE_EVERY_SECS,
+        View::Deleted => space_view::SPACE_EVERY.as_secs(),
+        _ => REFRESH_EVERY_SECS,
+    };
     let (label, fill, stroke, text) = if app.live {
         (format!("Live · {every} s"), colors.sel, colors.accent, Color32::WHITE)
     } else {
@@ -1367,7 +1427,8 @@ fn toolbar(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette, narrow: bool, sh
         let users = app.view == View::Users;
         let locks = app.view == View::Locks;
         let network = app.view == View::Network;
-        if (processes || users || locks || network) && !app.live {
+        let deleted = app.view == View::Deleted;
+        if (processes || users || locks || network || deleted) && !app.live {
             if ui.button("Resume").on_hover_text("Space").clicked() {
                 app.toggle_live();
             }
@@ -1384,6 +1445,9 @@ fn toolbar(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette, narrow: bool, sh
                 }
                 if network {
                     app.request_network();
+                }
+                if deleted {
+                    app.request_space();
                 }
             }
         }
@@ -1404,15 +1468,16 @@ fn toolbar(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette, narrow: bool, sh
             network_view::filter_chips(ui, app, colors, narrow);
         } else if users {
             chip(ui, "System accounts", &mut app.show_system, colors).on_hover_text("Service accounts such as postgres or dbus. People and root are always shown.");
-        } else {
+        } else if !deleted {
             ui.label(RichText::new(format!("Last {HISTORY_LEN} s · {SAMPLE_EVERY_SECS} s samples")).size(12.0).color(colors.muted));
         }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Lockscope").strong().size(16.0).color(colors.text));
+            // The window title already says it; on a narrow window the room goes to the search box.
             if !narrow {
+                ui.label(RichText::new("Lockscope").strong().size(16.0).color(colors.text));
                 brand_link(ui, app, colors);
             }
-            view_switch(ui, app, colors);
+            view_switch(ui, app, colors, narrow);
             if users {
                 let search = TextEdit::singleline(&mut app.user_query)
                     .id(Id::unique("user-search"))
@@ -1432,6 +1497,17 @@ fn toolbar(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette, narrow: bool, sh
                 ui.add(search);
                 if app.focus_search {
                     ui.memory_mut(|mem| mem.request_focus(Id::unique("net-search")));
+                    app.focus_search = false;
+                }
+            }
+            if deleted {
+                let search = TextEdit::singleline(&mut app.space_query)
+                    .id(Id::unique("space-search"))
+                    .hint_text("Search file, program or drive")
+                    .desired_width(ui.available_width());
+                ui.add(search);
+                if app.focus_search {
+                    ui.memory_mut(|mem| mem.request_focus(Id::unique("space-search")));
                     app.focus_search = false;
                 }
             }
@@ -1571,6 +1647,22 @@ fn status_bar(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette) {
                 ui.label(small(format!("· {mine} are yours")));
                 if hidden > 0 {
                     ui.label(small(if app.sample.is_root { format!("· {hidden} with no process found") } else { format!("· {hidden} with the owner hidden") }));
+                }
+                ui.label(small("·".into()));
+            } else if app.view == View::Deleted {
+                let shown = app.visible_space().len();
+                if !app.space_ready {
+                    ui.label(small("Reading deleted files…".into()));
+                } else {
+                    ui.label(RichText::new(shown.to_string()).size(14.0).strong().color(colors.text));
+                    ui.label(small(if shown == 1 { "deleted file still open".into() } else { "deleted files still open".into() }));
+                    ui.label(small(format!("· {} on disk", crate::model::format_kib(app.space.disk_bytes() / 1024))));
+                }
+                if app.space.unknown_sizes() > 0 {
+                    ui.label(small(format!("· {} of unknown size", app.space.unknown_sizes())));
+                }
+                if app.space.memory_bytes() > 0 {
+                    ui.label(small(format!("· {} in memory", crate::model::format_kib(app.space.memory_bytes() / 1024))));
                 }
                 ui.label(small("·".into()));
             } else if app.view == View::Locks {
@@ -2535,6 +2627,7 @@ fn report_view(ui: &mut Ui, app: &mut ProcessApp, colors: &Palette) {
     }
     ui.add_space(4.0);
     verdict_card(ui, &report.verdict, colors);
+    space_view::steps_card(ui, app, &report.steps, colors);
     ui.add_space(8.0);
     let noun = if report.holders.len() == 1 { "holder" } else { "holders" };
     ui.label(RichText::new(format!("{} {noun}", report.holders.len())).size(12.0).color(colors.muted));
@@ -3061,6 +3154,7 @@ mod tests {
             holders: Vec::new(),
             hidden_processes: 0,
             verdict: explain(false, &[], 0),
+            steps: Vec::new(),
         };
         match band_of(&DropState::Ready { reports: vec![report], index: 0 }) {
             Band::Ready(severity, path) => {
@@ -3520,7 +3614,7 @@ mod tests {
     #[test]
     fn ctrl_l_jumps_to_the_path_box_from_any_view() {
         let (mut app, _requests) = locks_app();
-        for view in [View::Processes, View::Users, View::Locks, View::Network, View::Performance] {
+        for view in [View::Processes, View::Users, View::Locks, View::Network, View::Deleted, View::Performance] {
             app.view = view;
             app.focus_path = false;
             press_with(&mut app, Key::L, Modifiers::COMMAND);
@@ -3633,6 +3727,7 @@ mod tests {
                     },
                     owner: if i % 5 == 0 { None } else { Some((50 + i, "a-program-with-a-rather-long-name".into())) },
                     mine: i % 5 != 0,
+                    steps: vec![crate::advice::Step { text: "Stop it:".into(), command: Some("kill 5".into()) }],
                 })
                 .collect();
             let ctx = Context::default();
@@ -3700,6 +3795,7 @@ mod tests {
             holders: Vec::new(),
             hidden_processes: 0,
             verdict: Verdict { severity, title: title.into(), lines: Vec::new() },
+            steps: Vec::new(),
         }
     }
 

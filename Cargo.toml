@@ -1,6 +1,6 @@
 [package]
 name = "lockscope"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Lockscope: who is running, which files they hold, and who is holding a file you want to change"
 license = "MIT"

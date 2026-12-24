@@ -50,6 +50,7 @@ pub(super) fn report_text(report: &FileReport, now: u64) -> String {
     if report.hidden_processes > 0 {
         out.push_str(&format!("Not readable: {} processes (other users); run as root for a complete answer\n", report.hidden_processes));
     }
+    out.push_str(&super::space_view::steps_as_text(&report.steps));
     out.push_str(&footer(now));
     out
 }
@@ -112,10 +113,12 @@ mod tests {
             holders: vec![Holder { pid: 7, user: "me".into(), process: "soffice.bin".into(), kind: HoldKind::WorkingDirectory }],
             hidden_processes: 2,
             verdict: Verdict { severity: Severity::Warn, title: "One program has it".into(), lines: vec!["You can still change it.".into()] },
+            steps: vec![crate::advice::Step { text: "Quit it:".into(), command: Some("kill 7".into()) }],
         };
         let text = report_text(&report, 0);
         assert!(text.contains("Verdict: WARNING: One program has it\n         You can still change it."));
         assert!(text.contains("Holders: 1\n  - soffice.bin (pid 7, me): "));
         assert!(text.contains("Not readable: 2 processes"));
+        assert!(text.contains("Next:\n  - Quit it:\n      kill 7\nRead by"), "{text}");
     }
 }

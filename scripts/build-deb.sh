@@ -75,6 +75,8 @@ Conflicts: process-viewer (<< 0.6.0)
 Description: See who runs what, and who is holding a file
  Lockscope shows who is running, who owns each process, which files and kernel
  locks they hold, and who is keeping a file from being changed or removed.
+ The commands 'lockscope who', 'port', 'locks' and 'deleted' answer in a
+ terminal without a desktop.
  A Performance view draws live CPU, memory, GPU, disk and network graphs.
  It reads local /proc only. End process sends SIGTERM to your own processes
  after a confirm click.

@@ -61,6 +61,8 @@ SCENES=(
   "locks-light-small|960x600|PV_VIEW=locks PV_THEME=light"
   "network-dark|1280x760|PV_VIEW=network PV_AT=6"
   "network-light-small|960x600|PV_VIEW=network PV_THEME=light PV_AT=6"
+  "deleted-dark|1280x760|PV_VIEW=deleted PV_AT=6"
+  "deleted-light-small|960x600|PV_VIEW=deleted PV_THEME=light PV_AT=6"
   "alerts-list|1280x760|PV_DEMO=alerts PV_AT=6"
   "recent-checks|1280x760|PV_VIEW=locks PV_DEMO=recent PV_AT=6"
   "changed-note|1280x760|PV_VIEW=locks PV_DEMO=changed PV_AT=7"
